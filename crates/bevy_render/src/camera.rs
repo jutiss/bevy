@@ -490,6 +490,7 @@ pub fn extract_cameras(
                 Option<&Exposure>,
                 Option<&TemporalJitter>,
                 Option<&MipBias>,
+                Option<&ViewFlags>,
                 Option<&RenderLayers>,
                 Option<&Projection>,
                 Has<NoIndirectDrawing>,
@@ -515,6 +516,7 @@ pub fn extract_cameras(
         ResolvedCompositingSpace,
         TemporalJitter,
         MipBias,
+        ViewFlags,
         RenderLayers,
         Projection,
         NoIndirectDrawing,
@@ -537,6 +539,7 @@ pub fn extract_cameras(
             exposure,
             temporal_jitter,
             mip_bias,
+            view_flags,
             render_layers,
             projection,
             no_indirect_drawing,
@@ -674,6 +677,12 @@ pub fn extract_cameras(
                 commands.insert(mip_bias.clone());
             } else {
                 commands.remove::<MipBias>();
+            }
+
+            if let Some(view_flags) = view_flags {
+                commands.insert(*view_flags);
+            } else {
+                commands.remove::<ViewFlags>();
             }
 
             if let Some(render_layers) = render_layers {
@@ -822,6 +831,14 @@ impl Default for MipBias {
         Self(-1.0)
     }
 }
+
+/// Camera component holding flags an app gives its view, read by its shaders as `View::flags`.
+///
+/// A view without one reads 0. The bits are the app's own: a shader can tell its views apart where
+/// they share pipelines (a cube map's faces drawn with the main camera's, say).
+#[derive(Component, Reflect, Clone, Copy, Default, Debug, PartialEq, Eq)]
+#[reflect(Default, Component)]
+pub struct ViewFlags(pub u32);
 
 /// Stores information about all entities that have changed in such a way as to
 /// potentially require their pipelines to be re-specialized.

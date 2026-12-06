@@ -94,6 +94,8 @@ struct View {
     color_grading: ColorGrading,
     mip_bias: f32,
     frame_count: u32,
+    /// The camera's `ViewFlags`, 0 without them.
+    flags: u32,
 };
 
 // -----------------
