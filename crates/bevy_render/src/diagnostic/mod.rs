@@ -117,10 +117,7 @@ pub fn resolve_encoder(
     render_device: Res<RenderDevice>,
     mut pending_buffers: ResMut<PendingCommandBuffers>,
 ) {
-    let mut encoder =
-        render_device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-    recorder.resolve(&mut encoder);
-    pending_buffers.push_encoder(encoder, "resolve_diagnostics");
+    recorder.resolve(pending_buffers.command_encoder(&render_device, "resolve_diagnostics"));
 }
 
 /// Ends the current frame for the diagnostics recorder and syncs it with the main world.

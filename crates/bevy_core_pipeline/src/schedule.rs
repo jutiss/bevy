@@ -15,7 +15,10 @@ use bevy_camera::{ClearColor, NormalizedRenderTarget};
 use bevy_ecs::{
     entity::EntityHashSet,
     prelude::*,
-    schedule::{InternedScheduleLabel, IntoScheduleConfigs, Schedule, ScheduleLabel, SystemSet},
+    schedule::{
+        InternedScheduleLabel, IntoScheduleConfigs, Schedule, ScheduleLabel,
+        SingleThreadedExecutor, SystemSet,
+    },
     system::SystemState,
 };
 #[cfg(feature = "trace")]
@@ -65,6 +68,10 @@ impl Core3d {
             auto_insert_apply_deferred: false,
             ..Default::default()
         });
+        // Render systems record into one shared command encoder in the order they run (see
+        // `RenderContext`), so they run one at a time in the schedule's order: the order in which
+        // their command buffers were submitted when each had its own.
+        schedule.set_executor(SingleThreadedExecutor::new());
 
         schedule.configure_sets((Prepass, MainPass, EarlyPostProcess, PostProcess).chain_weak());
 
@@ -104,6 +111,10 @@ impl Core2d {
             auto_insert_apply_deferred: false,
             ..Default::default()
         });
+        // Render systems record into one shared command encoder in the order they run (see
+        // `RenderContext`), so they run one at a time in the schedule's order: the order in which
+        // their command buffers were submitted when each had its own.
+        schedule.set_executor(SingleThreadedExecutor::new());
 
         schedule.configure_sets((Prepass, MainPass, EarlyPostProcess, PostProcess).chain_weak());
 
@@ -155,29 +166,24 @@ pub fn camera_driver(
 
     let diagnostics_enabled = world.contains_resource::<DiagnosticsRecorder>();
     let mut reached_root_camera = false;
+    // The diagnostic spans go into the shared encoder, after what the graph recorded before.
     if diagnostics_enabled {
-        let device = world.resource::<RenderDevice>().clone();
-        let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
-            label: Some("camera_driver_diagnostic_span"),
+        world.resource_scope(|world, mut pending: Mut<PendingCommandBuffers>| {
+            let encoder = pending
+                .command_encoder(world.resource::<RenderDevice>(), "camera_driver_span_begin");
+            world
+                .resource::<DiagnosticsRecorder>()
+                .begin_time_span(encoder, "auxiliary_views".into());
         });
-        world
-            .resource::<DiagnosticsRecorder>()
-            .begin_time_span(&mut encoder, "auxiliary_views".into());
-        world
-            .resource_mut::<PendingCommandBuffers>()
-            .push_encoder(encoder, "camera_driver_span_begin");
     }
     let end_time_span = |world: &mut World| {
-        let device = world.resource::<RenderDevice>().clone();
-        let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
-            label: Some("camera_driver_diagnostic_span"),
+        world.resource_scope(|world, mut pending: Mut<PendingCommandBuffers>| {
+            let encoder =
+                pending.command_encoder(world.resource::<RenderDevice>(), "camera_driver_span_end");
+            world
+                .resource::<DiagnosticsRecorder>()
+                .end_time_span(encoder);
         });
-        world
-            .resource::<DiagnosticsRecorder>()
-            .end_time_span(&mut encoder);
-        world
-            .resource_mut::<PendingCommandBuffers>()
-            .push_encoder(encoder, "camera_driver_span_end");
     };
 
     for root_view in root_views {
@@ -235,7 +241,15 @@ pub fn camera_driver(
             let _span =
                 bevy_log::info_span!("camera_schedule", camera = root_view.to_string()).entered();
 
+            // What the graph recorded before this view goes in a command buffer of its own, and
+            // so does this view's, so that each finishes in parallel with the others.
+            world
+                .resource_mut::<PendingCommandBuffers>()
+                .flush_encoder();
             world.run_schedule(schedule);
+            world
+                .resource_mut::<PendingCommandBuffers>()
+                .flush_encoder();
         }
     }
     if diagnostics_enabled && !reached_root_camera {

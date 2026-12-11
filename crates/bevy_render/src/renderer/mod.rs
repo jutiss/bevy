@@ -50,6 +50,10 @@ pub struct RenderGraph;
 impl RenderGraph {
     pub fn base_schedule() -> Schedule {
         let mut schedule = Schedule::new(Self);
+        // Render systems record into one shared command encoder in the order they run (see
+        // `RenderContext`), so they run one at a time in the schedule's order: the order in which
+        // their command buffers were submitted when each had its own.
+        schedule.set_executor(bevy_ecs::schedule::SingleThreadedExecutor::new());
         schedule.configure_sets(
             (
                 RenderGraphSystems::Begin,
