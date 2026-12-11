@@ -114,12 +114,13 @@ impl PendingCommandBuffersInner {
         if self.shared_out {
             HeldEncoder::Own(NamedEncoder::new(render_device, label))
         } else {
+            // The encoder first, so that a failure to create one leaves the slot free.
+            let shared = self
+                .shared
+                .take()
+                .unwrap_or_else(|| NamedEncoder::new(render_device, label));
             self.shared_out = true;
-            HeldEncoder::Shared(
-                self.shared
-                    .take()
-                    .unwrap_or_else(|| NamedEncoder::new(render_device, label)),
-            )
+            HeldEncoder::Shared(shared)
         }
     }
 
@@ -257,13 +258,19 @@ impl PendingCommandBuffers {
 
     pub fn is_empty(&self) -> bool {
         let inner = self.lock();
-        inner.commands.is_empty() && inner.shared.is_none() && inner.parked.is_empty()
+        inner.commands.is_empty()
+            && inner.shared.is_none()
+            && !inner.shared_out
+            && inner.parked.is_empty()
     }
 
     /// The number of command buffers that would be submitted now.
     pub fn len(&self) -> usize {
         let inner = self.lock();
-        inner.commands.len() + usize::from(inner.shared.is_some()) + inner.parked.len()
+        // The shared encoder counts whether it is here or out with a system.
+        inner.commands.len()
+            + usize::from(inner.shared.is_some() || inner.shared_out)
+            + inner.parked.len()
     }
 }
 
