@@ -933,11 +933,24 @@ pub fn check_entities_needing_specialization<M>(
     entities_needing_specialization.changed.clear();
     entities_needing_specialization.removed.clear();
 
-    // Gather all entities that need their specializations regenerated.
-    needs_specialization
-        .par_iter()
-        .for_each(|entity| par_local.borrow_local_mut().push(entity));
-    par_local.drain_into(&mut entities_needing_specialization.changed);
+    // Material types already run in parallel. For small populations, spawning
+    // and joining more tasks can cost more than checking the change ticks.
+    // The upper bound counts candidates before change filtering, so getting
+    // it only visits matching storages and never scans the entities twice.
+    const PARALLEL_THRESHOLD: usize = 4096;
+    let candidates = needs_specialization.iter();
+    if candidates
+        .size_hint()
+        .1
+        .is_some_and(|count| count < PARALLEL_THRESHOLD)
+    {
+        entities_needing_specialization.changed.extend(candidates);
+    } else {
+        needs_specialization
+            .par_iter()
+            .for_each(|entity| par_local.borrow_local_mut().push(entity));
+        par_local.drain_into(&mut entities_needing_specialization.changed);
+    }
 
     // All entities that removed their `Mesh3d` or `MeshMaterial3d` components
     // need to have their specializations removed as well.
