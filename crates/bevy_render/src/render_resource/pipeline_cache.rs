@@ -95,6 +95,7 @@ wgpu_wrapper! {
     struct WgpuPipelineLayout(PipelineLayout);
 
     struct WgpuShaderModule(ShaderModule);
+    struct WgpuPipelineCache(wgpu::PipelineCache);
 }
 
 #[derive(Default)]
@@ -221,6 +222,7 @@ pub struct PipelineCache {
     bindgroup_layout_cache: Arc<Mutex<BindGroupLayoutCache>>,
     shader_cache: Arc<Mutex<ShaderCache<WgpuShaderModule, RenderDevice>>>,
     device: RenderDevice,
+    driver_cache: Option<Arc<WgpuPipelineCache>>,
     pipelines: Vec<CachedPipeline>,
     waiting_pipelines: HashSet<CachedPipelineId>,
     new_pipelines: Mutex<Vec<CachedPipeline>>,
@@ -234,6 +236,12 @@ pub struct PipelineCache {
 }
 
 impl PipelineCache {
+    /// Use this device's driver cache for subsequently compiled pipelines. The caller
+    /// retains a clone to retrieve and persist the compiled data when appropriate.
+    pub fn set_driver_cache(&mut self, cache: wgpu::PipelineCache) {
+        self.driver_cache = Some(Arc::new(WgpuPipelineCache::new(cache)));
+    }
+
     /// Returns an iterator over the pipelines in the pipeline cache.
     pub fn pipelines(&self) -> impl Iterator<Item = &CachedPipeline> {
         self.pipelines.iter()
@@ -281,6 +289,7 @@ impl PipelineCache {
             bindgroup_layout_cache: default(),
             waiting_pipelines: default(),
             new_pipelines: default(),
+            driver_cache: None,
             pipelines: default(),
             global_shader_defs,
             synchronous_pipeline_compilation,
@@ -541,6 +550,7 @@ impl PipelineCache {
         descriptor: RenderPipelineDescriptor,
     ) -> CachedPipelineState {
         let device = self.device.clone();
+        let driver_cache = self.driver_cache.clone();
         let shader_cache = self.shader_cache.clone();
         let layout_cache = self.layout_cache.clone();
         let mut bindgroup_layout_cache = self.bindgroup_layout_cache.lock().unwrap();
@@ -646,7 +656,7 @@ impl PipelineCache {
                             },
                         },
                     ),
-                    cache: None,
+                    cache: driver_cache.as_deref().map(|cache| &**cache),
                 };
 
                 Ok(Pipeline::RenderPipeline(
@@ -663,6 +673,7 @@ impl PipelineCache {
         descriptor: ComputePipelineDescriptor,
     ) -> CachedPipelineState {
         let device = self.device.clone();
+        let driver_cache = self.driver_cache.clone();
         let shader_cache = self.shader_cache.clone();
         let layout_cache = self.layout_cache.clone();
         let mut bindgroup_layout_cache = self.bindgroup_layout_cache.lock().unwrap();
@@ -708,7 +719,7 @@ impl PipelineCache {
                         zero_initialize_workgroup_memory: descriptor
                             .zero_initialize_workgroup_memory,
                     },
-                    cache: None,
+                    cache: driver_cache.as_deref().map(|cache| &**cache),
                 };
 
                 Ok(Pipeline::ComputePipeline(
@@ -725,6 +736,7 @@ impl PipelineCache {
         descriptor: MeshPipelineDescriptor,
     ) -> CachedPipelineState {
         let device = self.device.clone();
+        let driver_cache = self.driver_cache.clone();
         let shader_cache = self.shader_cache.clone();
         let layout_cache = self.layout_cache.clone();
         let mut bindgroup_layout_cache = self.bindgroup_layout_cache.lock().unwrap();
@@ -846,7 +858,7 @@ impl PipelineCache {
                             },
                         },
                     ),
-                    cache: None,
+                    cache: driver_cache.as_deref().map(|cache| &**cache),
                 };
 
                 Ok(Pipeline::MeshPipeline(
