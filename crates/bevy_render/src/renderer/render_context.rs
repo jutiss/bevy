@@ -6,8 +6,10 @@ use alloc::borrow::Cow;
 use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::change_detection::Tick;
 use bevy_ecs::component::ComponentId;
+use bevy_ecs::error::{BevyError, ErrorContext};
 use bevy_ecs::prelude::*;
 use bevy_ecs::query::{QueryData, QueryFilter, QueryState};
+use bevy_ecs::schedule::{FixedBitSet, SingleThreadedExecutor, SystemExecutor, SystemSchedule};
 use bevy_ecs::system::{
     Deferred, SystemAccess, SystemBuffer, SystemMeta, SystemName, SystemParam,
     SystemParamValidationError,
@@ -19,6 +21,7 @@ use bevy_log::info_span;
 #[cfg(not(target_arch = "wasm32"))]
 use bevy_tasks::ComputeTaskPool;
 use core::marker::PhantomData;
+use std::sync::{Mutex, PoisonError};
 use wgpu::CommandBuffer;
 
 #[derive(Default)]
@@ -147,8 +150,69 @@ fn finish_parallel(
         .map(|(_, command_buffer)| command_buffer)
 }
 
+/// Runs a camera schedule in topological order, batching deferred recording between sync points.
+/// Replacing this executor (including with a parallel executor) restores per-system recording.
+pub struct CameraExecutor(SingleThreadedExecutor);
+
+impl Default for CameraExecutor {
+    fn default() -> Self {
+        Self(SingleThreadedExecutor::new())
+    }
+}
+
+impl SystemExecutor for CameraExecutor {
+    fn init(&mut self, schedule: &SystemSchedule) {
+        self.0.init(schedule);
+    }
+
+    fn run(
+        &mut self,
+        schedule: &mut SystemSchedule,
+        world: &mut World,
+        skip: Option<&FixedBitSet>,
+        handler: fn(BevyError, ErrorContext),
+    ) {
+        let previous = world.remove_resource::<CameraBatch>();
+        world.insert_resource(CameraBatch::default());
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.0.run(schedule, world, skip, handler);
+        }));
+        world.remove_resource::<CameraBatch>();
+        if let Some(previous) = previous {
+            world.insert_resource(previous);
+        }
+        if let Err(error) = result {
+            std::panic::resume_unwind(error);
+        }
+    }
+
+    fn set_apply_final_deferred(&mut self, value: bool) {
+        self.0.set_apply_final_deferred(value);
+    }
+}
+
+// Keep the batch separate from PendingCommandBuffers until ApplyDeferred. In particular,
+// direct pushes and FlushCommands must only see work that has already been applied.
+#[derive(Resource, Clone)]
+struct CameraBatch(std::sync::Arc<Mutex<WgpuRenderContextStateInner>>);
+
+impl Default for CameraBatch {
+    fn default() -> Self {
+        Self(std::sync::Arc::new(Mutex::new(WgpuRenderContextStateInner::new(
+            RenderContextStateInner::default(),
+        ))))
+    }
+}
+
+impl CameraBatch {
+    fn lock(&self) -> std::sync::MutexGuard<'_, WgpuRenderContextStateInner> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 #[derive(Default)]
 struct RenderContextStateInner {
+    uses: usize,
     command_encoder: Option<CommandEncoder>,
     commands: Vec<PendingCommandBuffer>,
     render_device: Option<RenderDevice>,
@@ -172,13 +236,14 @@ wgpu_wrapper!(struct WgpuRenderContextStateInner(RenderContextStateInner));
 /// This is used internally by the [`RenderContext`] system parameter. Implements [`SystemBuffer`] to
 /// append command buffers and unfinished encoders in topological system order. Pending encoders are
 /// finished in parallel immediately before submission.
-pub struct RenderContextState(WgpuRenderContextStateInner);
+pub struct RenderContextState(WgpuRenderContextStateInner, Option<CameraBatch>);
 
 impl Default for RenderContextState {
     fn default() -> Self {
-        Self(WgpuRenderContextStateInner::new(
-            RenderContextStateInner::default(),
-        ))
+        Self(
+            WgpuRenderContextStateInner::new(RenderContextStateInner::default()),
+            None,
+        )
     }
 }
 
@@ -207,7 +272,10 @@ impl SystemBuffer for RenderContextState {
         let _span =
             info_span!("RenderContextState::apply", system = %_system_meta.name()).entered();
 
-        let inner = &mut *self.0;
+        let batch = self.1.take();
+        let mut shared = batch.as_ref().map(CameraBatch::lock);
+        let inner = &mut **shared.as_deref_mut().unwrap_or(&mut self.0);
+        inner.uses = 0;
 
         inner.flush_encoder();
 
@@ -233,16 +301,40 @@ impl SystemBuffer for RenderContextState {
 #[derive(SystemParam)]
 pub struct RenderContext<'w, 's> {
     state: Deferred<'s, RenderContextState>,
+    batch: Option<Res<'w, CameraBatch>>,
     system_name: SystemName,
     render_device: Res<'w, RenderDevice>,
     diagnostics_recorder: Option<Res<'w, DiagnosticsRecorder>>,
 }
 
+impl Drop for RenderContext<'_, '_> {
+    fn drop(&mut self) {
+        if self.state.0.render_device.is_some() && let Some(batch) = self.state.1.take() {
+            let inner = &mut *self.state.0;
+            // Four uses balanced finish parallelism against queue overhead in the town view.
+            if inner.uses >= 4 {
+                inner.flush_encoder();
+                inner.uses = 0;
+            }
+            let mut shared = batch.lock();
+            core::mem::swap(&mut self.state.0, &mut *shared);
+            drop(shared);
+            self.state.1 = Some(batch);
+        }
+    }
+}
+
 impl<'w, 's> RenderContext<'w, 's> {
     fn ensure_device(&mut self) {
         if self.state.0.render_device.is_none() {
+            if let Some(batch) = &self.batch {
+                let mut shared = batch.lock();
+                core::mem::swap(&mut self.state.0, &mut *shared);
+                self.state.1 = Some((**batch).clone());
+            }
             self.state.0.render_device = Some(self.render_device.clone());
         }
+        self.state.0.uses += 1;
     }
 
     /// Returns the render device associated with this render context.
@@ -281,7 +373,9 @@ impl<'w, 's> RenderContext<'w, 's> {
 
     /// Adds a finished command buffer to be submitted later.
     pub fn add_command_buffer(&mut self, command_buffer: CommandBuffer) {
+        self.ensure_device();
         self.state.flush_encoder();
+        self.state.0.uses = 0;
         self.state
             .0
             .commands
@@ -407,4 +501,110 @@ unsafe impl<'a, D: QueryData + 'static, F: QueryFilter + 'static> SystemParam
 unsafe impl<'w, 's, D: bevy_ecs::query::ReadOnlyQueryData + 'static, F: QueryFilter + 'static>
     bevy_ecs::system::ReadOnlySystemParam for ViewQuery<'w, 's, D, F>
 {
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::renderer::RenderQueue;
+
+    fn world() -> World {
+        ComputeTaskPool::get_or_init(bevy_tasks::TaskPool::new);
+        let (device, queue) = wgpu::Device::noop(&Default::default());
+        let mut world = World::new();
+        world.insert_resource(RenderDevice::new(device));
+        world.insert_resource(RenderQueue::new(queue));
+        world.init_resource::<PendingCommandBuffers>();
+        world
+    }
+
+    fn record(mut ctx: RenderContext) {
+        ctx.command_encoder().insert_debug_marker("test");
+    }
+
+    #[test]
+    fn camera_batches_stop_at_deferred_boundaries() {
+        let mut world = world();
+        let mut schedule = Schedule::default();
+        schedule.set_executor(CameraExecutor::default());
+        schedule.add_systems((
+            record,
+            record,
+            |mut ctx: RenderContext, mut flush: FlushCommands| {
+                ctx.command_encoder().insert_debug_marker("still deferred");
+                assert!(flush.pending.is_empty());
+                flush.flush();
+            },
+            |mut pending: ResMut<PendingCommandBuffers>, device: Res<RenderDevice>| {
+                pending.push([device.create_command_encoder(&Default::default()).finish()]);
+                assert_eq!(pending.len(), 1);
+            },
+            ApplyDeferred,
+            |mut ctx: RenderContext, mut flush: FlushCommands| {
+                ctx.command_encoder().insert_debug_marker("next batch");
+                assert_eq!(flush.pending.len(), 2);
+                assert!(matches!(flush.pending.0.commands[0], PendingCommandBuffer::Buffer(_)));
+                assert!(!flush.pending.is_empty());
+                flush.flush();
+                assert!(flush.pending.is_empty());
+            },
+        ).chain_ignore_deferred());
+        schedule.run(&mut world);
+        assert_eq!(world.resource::<PendingCommandBuffers>().len(), 1);
+        assert!(!world.contains_resource::<CameraBatch>());
+    }
+
+    #[test]
+    fn unwinding_before_encoder_creation_leaves_recording_available() {
+        let mut world = world();
+        let mut schedule = Schedule::default();
+        schedule.set_executor(CameraExecutor::default());
+        schedule.add_systems(|mut ctx: RenderContext| -> () {
+            ctx.ensure_device();
+            panic!("interrupted before encoder allocation");
+        });
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            schedule.run(&mut world);
+        }));
+        assert!(result.is_err());
+        assert!(!world.contains_resource::<CameraBatch>());
+        let mut next = Schedule::default();
+        next.set_executor(CameraExecutor::default());
+        next.add_systems((record, record));
+        next.run(&mut world);
+        assert_eq!(world.resource::<PendingCommandBuffers>().len(), 1);
+    }
+
+    #[test]
+    fn explicit_buffers_split_the_batch() {
+        let mut world = world();
+        let mut schedule = Schedule::default();
+        schedule.set_executor(CameraExecutor::default());
+        schedule.add_systems((
+            record,
+            |mut ctx: RenderContext| {
+                let encoder = ctx.render_device().create_command_encoder(&Default::default());
+                ctx.add_command_buffer(encoder.finish());
+            },
+            record,
+        ).chain_ignore_deferred());
+        schedule.run(&mut world);
+        let pending = world.resource::<PendingCommandBuffers>();
+        assert_eq!(pending.len(), 3);
+        assert!(matches!(pending.0.commands[1], PendingCommandBuffer::Buffer(_)));
+    }
+
+    #[cfg(feature = "multi_threaded")]
+    #[test]
+    fn replacing_the_camera_executor_restores_per_system_order() {
+        let mut world = world();
+        let mut schedule = Schedule::default();
+        schedule.set_executor(CameraExecutor::default());
+        schedule.add_systems((record, record));
+        schedule.run(&mut world);
+        assert_eq!(world.resource_mut::<PendingCommandBuffers>().finish().count(), 1);
+        schedule.set_executor(bevy_ecs::schedule::MultiThreadedExecutor::new());
+        schedule.run(&mut world);
+        assert_eq!(world.resource_mut::<PendingCommandBuffers>().finish().count(), 2);
+    }
 }

@@ -334,8 +334,7 @@ pub fn volumetric_fog(
             .depth_stencil_views()
             .depth_only_view()
         else {
-            time_span.end(ctx.command_encoder());
-            return;
+            break;
         };
 
         // If the camera is outside the fog volume, pick the cube mesh;
@@ -366,8 +365,7 @@ pub fn volumetric_fog(
         // This should always succeed, but if the asset was unloaded don't
         // panic.
         let Some(render_mesh) = render_meshes.get(&mesh_handle) else {
-            time_span.end(ctx.command_encoder());
-            return;
+            break;
         };
 
         // Create the bind group for the view.
